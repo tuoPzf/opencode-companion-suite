@@ -30,7 +30,7 @@ OpenCode 的插件运行在服务进程里，`setup` 里起 `setInterval` 即可
 
 ### 工具权限
 
-创建会话时带 deny-all 只是第一层；创建后再用 `session.update` 写入同样的规则，失败则中止本轮。已知 2.1.4 的创建回显可能为空，因此不以回显作为成功判据。
+默认拒绝一切工具，但显式放行 `websearch` 和 `webfetch`，让角色能自己查资料而不是编造；shell、edit、write、subagent 等仍然拒绝。规则按「最后匹配生效」工作：实测 deny 之后追加的 allow 能成功调用 websearch。注意 `webfetch` 是对外网络请求，不是本地只读操作。创建会话时带规则只是第一层，创建后再用 `session.update` 写入同样的规则，失败则中止本轮。已知 2.1.4 的创建回显可能为空，因此不以回显作为成功判据。
 
 ### 状态机
 

@@ -12,10 +12,19 @@ import { defineExtension } from "./contract.js";
 import { normaliseOptions } from "./config.js";
 import { createState } from "./state.js";
 
+// Chat-only by default, but browsing is allowed: the model may look things up
+// instead of guessing. Everything that touches the machine stays denied.
+export const SESSION_PERMISSIONS = [
+  { action: "*", resource: "*", effect: "deny" },
+  { action: "websearch", resource: "*", effect: "allow" },
+  { action: "webfetch", resource: "*", effect: "allow" },
+];
+
 const DEFAULT_PERSONA = "你是一个说话自然的聊天搭子：语气轻松、句子短，偶尔有点小脾气但心软。";
 const CAPABILITY_MARKER = "[companion-suite:capability]";
 const CAPABILITY_NOTE = `${CAPABILITY_MARKER}
-后台已启用主动消息插件：即使对方不先开口，插件也可能在合适的时候替你发起一条新会话并连发几条消息。这是环境能力，不是你可调用的工具；不要声称能手动定时，也不要在聊天里解释插件实现。`;
+后台已启用主动消息插件：即使对方不先开口，插件也可能在合适的时候替你发起一条新会话并连发几条消息。这是环境能力，不是你可调用的工具；不要声称能手动定时，也不要在聊天里解释插件实现。
+需要查资料时可以用 websearch / webfetch 工具，查到的内容当作参考再自己说，不要贴大段原文。`;
 
 function judgeInstruction(persona) {
   return `${persona}
@@ -370,7 +379,7 @@ async function runTurn({ ctx, options, verdict, bubbles, log, isStopped = () => 
     model: { providerID: options.providerID, id: options.modelID, ...(options.variant ? { variant: options.variant } : {}) },
     location: { directory: options.chatDirectory },
     metadata: { "opencode-proactive-companion": { version: 2, purpose: "proactive-companion", session_key: key } },
-    permissions: [{ action: "*", resource: "*", effect: "deny" }],
+    permissions: SESSION_PERMISSIONS,
   });
   const sessionID = created?.id ?? created?.data?.id;
   if (!sessionID) throw new Error("session create returned no id");
@@ -379,7 +388,7 @@ async function runTurn({ ctx, options, verdict, bubbles, log, isStopped = () => 
   // persisted); re-apply as an explicit update and treat failure as fatal.
   await ctx.session.update({
     sessionID,
-    permissions: [{ action: "*", resource: "*", effect: "deny" }],
+    permissions: SESSION_PERMISSIONS,
   });
 
   if (isStopped()) return { sessionID, sent: 0, texts: [], userReplied: false };

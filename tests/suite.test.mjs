@@ -187,3 +187,15 @@ test("recentExchange tolerates messages without timestamps", async () => {
   assert.equal(result.items.length, 1);
   assert.equal(result.items[0][1], "无时间");
 });
+
+test("session permissions allow browsing but nothing that touches the machine", async () => {
+  const { SESSION_PERMISSIONS } = await import("../src/index.js");
+  assert.deepEqual(SESSION_PERMISSIONS, [
+    { action: "*", resource: "*", effect: "deny" },
+    { action: "websearch", resource: "*", effect: "allow" },
+    { action: "webfetch", resource: "*", effect: "allow" },
+  ]);
+  for (const denied of ["shell", "edit", "write", "subagent"]) {
+    assert.equal(SESSION_PERMISSIONS.some((rule) => rule.action === denied && rule.effect === "allow"), false);
+  }
+});
