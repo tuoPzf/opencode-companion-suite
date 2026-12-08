@@ -1,0 +1,68 @@
+# 架构
+
+```text
+OpenCode 服务
+└── 项目级插件 companion-suite
+    ├── tick 循环（setInterval + 首次 60s）
+    │   ├── judge：读最近对话 → ctx.generate.text → 严格 JSON
+    │   └── turn：建会话 → 收紧权限 → 隐藏输入 → 等稳定 → 下一条
+    ├── 状态：ctx.storage（上次开口、未回复数、最近理由）
+    ├── 加载器 PluginHost
+    │   ├── 内置适配器：native / opencode / function / hooks / manifest / dsh
+    │   └── 声明式适配器：module / process(JSONL)
+    └── 扩展钩子：onTick / onMemoryRecall / beforeSpeak / afterSpeak / onMemoryStore
+```
+
+## 关键设计
+
+### 为什么不用外部定时器
+
+OpenCode 的插件运行在服务进程里，`setup` 里起 `setInterval` 即可；卸载时返回的 cleanup 负责 `clearInterval` 并卸载扩展。这样不需要 systemd/cron，也不会出现「服务停了定时器还在跑」。
+
+### 判「说完了」
+
+不依赖会话对象的 `time` 字段（2.1.4 上不存在），而是：
+
+1. 记录本轮开始前的助手消息；
+2. 轮询消息，只取 `content[].type === "text"` 的部分（排除 reasoning）；
+3. 出现新助手消息且文本连续 `quietMs` 未变化，判定完成；
+4. 期间若出现新的用户消息，立即停止后续气泡。
+
+### 工具权限
+
+创建会话时带 deny-all 只是第一层；创建后再用 `session.update` 写入同样的规则，失败则中止本轮。已知 2.1.4 的创建回显可能为空，因此不以回显作为成功判据。
+
+### 状态机
+
+```text
+idle ──tick──> cooldown（距上次 < minGap）──> 等下一次
+             └> judge ──declined──> idle
+                       └──speak──> claim（先写 lastSpoke）──> turn
+                                                     ├─ 成功：未回复数 +1
+                                                     ├─ 用户插话：清零
+                                                     └─ 异常：保留冷却，不重试
+```
+
+先占位再发言，崩溃也不会连发。
+
+### 加载器边界
+
+- 扩展拿到的是受限 api，不是 OpenCode `ctx`；
+- 每个扩展的 setup 与 hook 都有超时；
+- 一个扩展失败不影响其他扩展和主流程；
+- 路径必须落在 `<chatDirectory>/.opencode/plugins/` 内，`data:`/`http(s):` 一律拒绝；
+- 进程桥按 id 配对、写串行、超时杀进程。
+
+## 目录
+
+```text
+index.js                 包根入口（OpenCode 读取）
+src/index.js             主流程
+src/loader.js            加载器、内置适配器、dsh 门面
+src/adapters/spec.js     声明式 module/process 适配器
+src/config.js            选项校验
+src/state.js             状态读写与校验
+tests/                   单元测试
+fixtures/                测试夹具
+examples/bridges/        桥接示例（不随 npm 包发布）
+```

@@ -1,0 +1,1 @@
+{ "name": "escape-entry", "main": "../outside.js", "dsh": { "bundle": { "patch": "./x.yml" } } }

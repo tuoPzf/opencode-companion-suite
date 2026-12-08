@@ -1,0 +1,36 @@
+{
+  "name": "opencode-companion-suite",
+  "version": "0.1.2",
+  "private": true,
+  "type": "module",
+  "main": "./index.js",
+  "exports": {
+    ".": "./index.js",
+    "./loader": "./src/loader.js",
+    "./contract": "./src/contract.js"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "test": "node --test tests/"
+  },
+  "description": "Project-level OpenCode plugin: persona decides when to chat, with an extensible plugin loader.",
+  "license": "MIT",
+  "files": [
+    "index.js",
+    "src",
+    "README.md",
+    "LICENSE"
+  ],
+  "keywords": [
+    "opencode",
+    "plugin",
+    "proactive",
+    "companion",
+    "loader",
+    "dsh",
+    "astrbot"
+  ],
+  "sideEffects": false
+}

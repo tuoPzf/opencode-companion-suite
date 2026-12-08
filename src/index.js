@@ -1,0 +1,403 @@
+/**
+ * Companion suite: one project-level plugin that lets a chat persona decide
+ * when to start a conversation, and hosts other extensions (memory, bridges)
+ * through the loader.
+ */
+
+import path from "node:path";
+import { createHost } from "./loader.js";
+import { adapterFromSpec as specAdapter } from "./adapters/spec.js";
+import { defineExtension } from "./contract.js";
+import { normaliseOptions } from "./config.js";
+import { createState } from "./state.js";
+
+const DEFAULT_PERSONA = "你是一个说话自然的聊天搭子：语气轻松、句子短，偶尔有点小脾气但心软。";
+
+function judgeInstruction(persona) {
+  return `${persona}
+现在轮到你决定：这一刻要不要主动找对方说话。
+参考：现在几点、最近几条对话、对方多久没说话、上次你开口后对方回没回。
+不要每次都说话；刚说过而对方没回要更克制。
+只输出一行 JSON：{"speak": true/false, "bubbles": 2-4, "title": "2-8字短标题", "reason": "一句话"}`;
+}
+
+export default {
+  id: "opencode-companion-suite",
+  setup: async (ctx) => {
+    const options = normaliseOptions(ctx.options ?? {});
+    if (!options.enabled) {
+      ctx.log?.("info", "companion suite disabled by options");
+      return;
+    }
+
+    const log = (level, message) => ctx.log?.(level, message);
+    const state = createState(ctx.storage, options.stateKey);
+
+    // Ensure the persona agent exists; never overwrite a persona the user
+    // already wrote by hand. Best-effort, never fatal.
+    if (options.agentID && typeof ctx.agent?.transform === "function") {
+      try {
+        const existing = await ctx.agent.get?.({ agentID: options.agentID }).catch?.(() => null);
+        const present = Boolean(existing?.id ?? existing?.data?.id ?? existing);
+        if (present) {
+          log("info", `agent ${options.agentID} already exists; leaving its persona untouched`);
+        } else {
+          await ctx.agent.transform((editor) => {
+            editor.update(options.agentID, (agent) => {
+              agent.mode = "primary";
+              agent.description = options.persona.slice(0, 120);
+              agent.system = options.persona;
+            });
+          });
+        }
+      } catch (error) {
+        log("warn", `could not create agent ${options.agentID}: ${error.message}`);
+      }
+    }
+    const host = createHost({ log: ({ level, message }) => log(level, message) });
+    for (const spec of options.adapters ?? []) {
+      host.registerAdapter(spec.id, specAdapter(spec));
+    }
+    const cleanups = [];
+    const allowedRoot = path.join(options.chatDirectory, ".opencode", "plugins");
+    for (const entry of options.extensions) {
+      try {
+        const handle = await host.load(entry.specifier, {
+          baseDirectory: options.chatDirectory,
+          allowedRoot,
+          options: entry.options ?? {},
+          id: entry.id,
+          forceAdapter: entry.adapter,
+        });
+        cleanups.push(() => handle.cleanup());
+      } catch (error) {
+        log("warn", `extension ${entry.id ?? entry.specifier} failed to load: ${error.message}`);
+      }
+    }
+
+    let running = false;
+    let stopped = false;
+    let timer = null;
+    let first = null;
+
+    const tick = async () => {
+      if (running || stopped) return;
+      running = true;
+      try {
+        await runTick({ ctx, options, host, state, log, isStopped: () => stopped });
+      } catch (error) {
+        log("warn", `tick failed: ${error.message}`);
+      } finally {
+        running = false;
+      }
+    };
+
+    timer = setInterval(tick, options.tickMinutes * 60_000);
+    timer.unref?.();
+    first = setTimeout(tick, Math.min(60_000, options.tickMinutes * 60_000));
+    first.unref?.();
+
+    return async () => {
+      stopped = true;
+      if (timer) clearInterval(timer);
+      if (first) clearTimeout(first);
+      timer = null;
+      first = null;
+      for (const dispose of cleanups.reverse()) await dispose();
+      await host.unloadAll();
+      log("info", "companion suite stopped");
+    };
+  },
+};
+
+export async function runTick({
+  ctx,
+  options,
+  host,
+  state,
+  log = () => {},
+  now = () => new Date(),
+  isStopped = () => false,
+}) {
+  const moment = now();
+  const stored = await state.read();
+  if (stored.lastSpoke !== null && stored.lastSpoke > moment.getTime() + 60_000) {
+    throw new Error("stored lastSpoke is in the future; refusing to decide");
+  }
+  const minutesSince = stored.lastSpoke !== null ? (moment.getTime() - stored.lastSpoke) / 60000 : null;
+
+  // Hard floor: never two bursts close together, even if a run crashed midway.
+  if (minutesSince !== null && minutesSince < options.minGapMinutes) {
+    log("debug", "companion-suite: cooldown");
+    stored.lastDecision = "cooldown";
+    await state.write(stored);
+    return { spoke: false, reason: "cooldown" };
+  }
+
+  const sessions = await listOwned(ctx, options);
+  const recent = await recentExchange(ctx, sessions);
+  if (recent.lastUserAt && stored.lastSpoke && recent.lastUserAt > stored.lastSpoke) {
+    stored.unanswered = 0;
+  }
+
+  const tickHooks = await host.call("onTick", { now: moment.toISOString(), recent: recent.items });
+  const veto = tickHooks.some((result) => result.ok && result.value?.veto === true);
+
+  const recall = await host.call("onMemoryRecall", { recent: recent.items, now: moment.toISOString() });
+  const recalled = recall
+    .filter((result) => result.ok && result.value)
+    .map((result) => String(Array.isArray(result.value) ? result.value.join("；") : result.value))
+    .filter(Boolean)
+    .join("\n");
+  const prompt = buildPrompt({
+    moment,
+    options,
+    minutesSince,
+    unanswered: stored.unanswered,
+    recent,
+    recalled,
+  });
+  let verdict = { speak: false, bubbles: 3, title: "", reason: "not-evaluated" };
+  if (!veto) {
+    const text = await ctx.generate?.text?.({
+      model: { providerID: options.providerID, id: options.modelID, ...(options.variant ? { variant: options.variant } : {}) },
+      prompt,
+    });
+    verdict = parseVerdict(extractText(text));
+  } else {
+    verdict = { speak: false, bubbles: 3, title: "", reason: "vetoed-by-extension" };
+  }
+
+  stored.lastTick = moment.getTime();
+  stored.lastReason = String(verdict.reason ?? "").slice(0, 200);
+
+  if (!verdict.speak) {
+    log("info", `companion-suite: declined (${String(verdict.reason).slice(0, 120)})`);
+    stored.lastDecision = "declined";
+    await state.write(stored);
+    return { spoke: false, reason: "judge-declined", detail: verdict.reason };
+  }
+
+  // Claim the slot before speaking so a crash cannot cause a second burst.
+  stored.lastSpoke = moment.getTime();
+  stored.speaks += 1;
+  stored.lastDecision = "speaking";
+  await state.write(stored);
+
+  let bubbles = verdict.bubbles;
+  const before = await host.call("beforeSpeak", { bubbles, title: verdict.title, verdict });
+  const replaced = before.find((result) => result.ok && Array.isArray(result.value?.bubbles));
+  if (replaced) bubbles = replaced.value.bubbles;
+
+  if (isStopped()) return { spoke: false, reason: "stopped" };
+
+  let turnResult;
+  try {
+    turnResult = await runTurn({ ctx, options, verdict, bubbles, log, isStopped });
+  } catch (error) {
+    stored.lastReason = `turn-error: ${error.message}`.slice(0, 200);
+    await state.write(stored);
+    throw error;
+  }
+
+  const texts = Array.isArray(turnResult.texts) ? turnResult.texts : [];
+  if (texts.length) {
+    stored.unanswered = turnResult.userReplied ? 0 : stored.unanswered + 1;
+  }
+  await state.write(stored);
+  log("info", `companion-suite: spoke ${texts.length} bubble(s) in ${turnResult.sessionID}`);
+  await host.call("afterSpeak", { bubbles: texts, title: verdict.title, sessionID: turnResult.sessionID });
+  await host.call("onMemoryStore", { sessionID: turnResult.sessionID, texts, title: verdict.title });
+  return { spoke: texts.length > 0, reason: texts.length ? "spoke" : "empty-turn", bubbles: texts };
+}
+
+export function buildPrompt({ moment, options, minutesSince, unanswered, recent, recalled = "" }) {
+  const local = new Date(moment.getTime() + options.utcOffsetMinutes * 60_000);
+  const lines = [judgeInstruction(options.persona ?? DEFAULT_PERSONA), "", `现在：${local.toISOString().slice(0, 16).replace("T", " ")}`];
+  lines.push(minutesSince === null ? "你还没主动说过话。" : `距上次主动开口：约 ${Math.floor(minutesSince)} 分钟。`);
+  lines.push(`连续没被回复的主动消息数：${unanswered}`);
+  if (recent.lastUserAt) {
+    const quiet = Math.max(0, Math.floor((moment.getTime() - recent.lastUserAt) / 60000));
+    lines.push(`对方上次发言距今：约 ${quiet} 分钟。`);
+  }
+  if (recalled) {
+    lines.push("", "可参考的长期记忆（可能过时，仅作背景）：");
+    lines.push(recalled.slice(0, 800));
+  }
+  if (recent.items.length) {
+    lines.push("", "最近的对话（旧→新）：");
+    for (const [role, text] of recent.items) {
+      lines.push(`${role === "assistant" ? "你" : "对方"}：${String(text).slice(0, 200)}`);
+    }
+  }
+  lines.push("", "给出 JSON 决定。");
+  return lines.join("\n");
+}
+
+export function parseVerdict(text) {
+  const match = typeof text === "string" ? text.match(/\{[\s\S]*\}/) : null;
+  if (!match) return { speak: false, bubbles: 3, title: "", reason: "unparseable" };
+  let payload;
+  try {
+    payload = JSON.parse(match[0]);
+  } catch {
+    return { speak: false, bubbles: 3, title: "", reason: "invalid-json" };
+  }
+  if (!payload || typeof payload.speak !== "boolean") {
+    return { speak: false, bubbles: 3, title: "", reason: "missing-speak" };
+  }
+  const bubbles = Number.isInteger(payload.bubbles) && payload.bubbles >= 2 && payload.bubbles <= 4 ? payload.bubbles : 3;
+  return {
+    speak: payload.speak,
+    bubbles,
+    title: cleanTitle(payload.title),
+    reason: typeof payload.reason === "string" ? payload.reason.slice(0, 200) : "",
+  };
+}
+
+function cleanTitle(value) {
+  if (typeof value !== "string") return "";
+  const cleaned = value.split(/\s+/).filter(Boolean).join(" ");
+  if (/主动|系统|proactive/i.test(cleaned)) return "";
+  return cleaned.slice(0, 16);
+}
+
+function extractText(result) {
+  if (!result) return "";
+  if (typeof result === "string") return result;
+  if (typeof result.text === "string") return result.text;
+  if (typeof result.data?.text === "string") return result.data.text;
+  return "";
+}
+
+async function listOwned(ctx, options) {
+  const page = await ctx.session?.list?.({
+    directory: options.chatDirectory,
+    parentID: null,
+    limit: 50,
+    order: "desc",
+  });
+  const items = page?.data ?? page?.sessions ?? [];
+  return items.filter(
+    (session) =>
+      session &&
+      (!options.agentID || session.agent === options.agentID) &&
+      session.location?.directory === options.chatDirectory &&
+      session.metadata?.["opencode-proactive-companion"]?.purpose === "proactive-companion"
+  );
+}
+
+async function recentExchange(ctx, sessions) {
+  const newest = sessions[0];
+  if (!newest) return { items: [], lastUserAt: null };
+  const messages = await ctx.session?.context?.({ sessionID: newest.id });
+  const list = Array.isArray(messages) ? messages : messages?.data ?? [];
+  const items = [];
+  let lastUserAt = null;
+  for (const message of list) {
+    if (!message || !["user", "assistant"].includes(message.type)) continue;
+    const text =
+      message.type === "assistant"
+        ? (message.content ?? []).filter((part) => (part.type ?? "text") === "text").map((part) => part.text ?? "").join("")
+        : message.text ?? "";
+    if (!text.trim()) continue;
+    items.push([message.type, text]);
+    if (message.type === "user" && message.time?.created) lastUserAt = message.time.created;
+  }
+  return { items: items.slice(-10), lastUserAt };
+}
+
+async function runTurn({ ctx, options, verdict, bubbles, log, isStopped = () => false }) {
+  const key = `suite-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  const created = await ctx.session.create({
+    title: verdict.title || options.agentID || "chat",
+    agent: options.agentID,
+    model: { providerID: options.providerID, id: options.modelID, ...(options.variant ? { variant: options.variant } : {}) },
+    location: { directory: options.chatDirectory },
+    metadata: { "opencode-proactive-companion": { version: 2, purpose: "proactive-companion", session_key: key } },
+    permissions: [{ action: "*", resource: "*", effect: "deny" }],
+  });
+  const sessionID = created?.id ?? created?.data?.id;
+  if (!sessionID) throw new Error("session create returned no id");
+
+  // Creating with permissions is not enough in 2.1.4 (the field may not be
+  // persisted); re-apply as an explicit update and treat failure as fatal.
+  await ctx.session.update({
+    sessionID,
+    permissions: [{ action: "*", resource: "*", effect: "deny" }],
+  });
+
+  if (isStopped()) return { sessionID, sent: 0, texts: [], userReplied: false };
+  const baseline = await assistantBodies(ctx, sessionID);
+  const userBaseline = await countUserMessages(ctx, sessionID);
+  const prompt = "用你平时聊天的口吻主动说一句话，只写台词，不要旁白。";
+  await ctx.session.synthetic({ sessionID, text: prompt, delivery: "queue", resume: true });
+  let reply = await waitForReply(ctx, sessionID, {
+    baseline,
+    userBaseline,
+    quietMs: options.quietMs,
+    timeoutMs: options.replyTimeoutMs,
+    isStopped,
+  });
+  const texts = reply.texts;
+  let userReplied = reply.userReplied;
+
+  for (let index = texts.length; index < bubbles; index += 1) {
+    if (isStopped()) break;
+    const before = await assistantBodies(ctx, sessionID);
+    await ctx.session.synthetic({ sessionID, text: "再补一句很短的，只写台词。", delivery: "queue", resume: true });
+    const more = await waitForReply(ctx, sessionID, {
+      baseline: before,
+      userBaseline,
+      quietMs: options.quietMs,
+      timeoutMs: options.replyTimeoutMs,
+      isStopped,
+    });
+    userReplied = userReplied || more.userReplied;
+    if (!more.texts.length) break;
+    texts.push(...more.texts);
+  }
+  return { sessionID, sent: texts.length, texts, userReplied };
+}
+
+async function assistantBodies(ctx, sessionID) {
+  const messages = await ctx.session.context({ sessionID });
+  const list = Array.isArray(messages) ? messages : messages?.data ?? [];
+  return list
+    .filter((message) => message?.type === "assistant")
+    .map((message) => (message.content ?? []).filter((part) => (part.type ?? "text") === "text").map((part) => part.text ?? "").join(""))
+    .filter((text) => text.trim());
+}
+
+async function countUserMessages(ctx, sessionID) {
+  const messages = await ctx.session.context({ sessionID });
+  const list = Array.isArray(messages) ? messages : messages?.data ?? [];
+  return list.filter((message) => message?.type === "user").length;
+}
+
+async function waitForReply(
+  ctx,
+  sessionID,
+  { baseline, userBaseline = 0, quietMs, timeoutMs, isStopped = () => false }
+) {
+  const started = Date.now();
+  let lastJoined = "";
+  let lastChange = Date.now();
+  while (Date.now() - started < timeoutMs) {
+    if (isStopped()) return { texts: [], userReplied: false };
+    if ((await countUserMessages(ctx, sessionID)) > userBaseline) {
+      return { texts: [], userReplied: true };
+    }
+    const bodies = await assistantBodies(ctx, sessionID);
+    const fresh = bodies.slice(baseline.length);
+    const joined = fresh.join("\n");
+    if (joined && joined !== lastJoined) {
+      lastJoined = joined;
+      lastChange = Date.now();
+    } else if (joined && Date.now() - lastChange >= quietMs) {
+      return { texts: fresh, userReplied: false };
+    }
+    await new Promise((resolve) => setTimeout(resolve, 250));
+  }
+  return { texts: [], userReplied: false };
+}
