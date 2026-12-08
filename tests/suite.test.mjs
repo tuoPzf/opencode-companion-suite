@@ -92,3 +92,22 @@ test("adapter specs are validated in options", () => {
   const ok = normaliseOptions({ ...base, adapters: [{ id: "custom", kind: "module", exports: ["activate"] }] });
   assert.equal(ok.adapters[0].exports[0], "activate");
 });
+
+test("proactive memory writes a rolling file and index pointer", async () => {
+  const fs = await import("node:fs");
+  const os = await import("node:os");
+  const path = await import("node:path");
+  const { recordProactiveMemory } = await import("../src/index.js");
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "memory-"));
+  recordProactiveMemory(dir, { title: "下雨了", text: "第一句", sessionID: "ses_a", at: new Date("2026-12-08T01:00:00Z") });
+  recordProactiveMemory(dir, { title: "早上", text: "第二句", sessionID: "ses_b", at: new Date("2026-12-08T02:00:00Z") });
+  const body = fs.readFileSync(path.join(dir, "companion-proactive.md"), "utf8");
+  assert.match(body, /name: companion-proactive/);
+  assert.match(body, /## 2026-12-08T01:00:00.000Z 下雨了/);
+  assert.match(body, /第一句/);
+  assert.match(body, /第二句/);
+  const index = fs.readFileSync(path.join(dir, "MEMORY.md"), "utf8");
+  assert.match(index, /companion-proactive\.md/);
+  assert.equal(fs.statSync(path.join(dir, "companion-proactive.md")).mode & 0o777, 0o600);
+  fs.rmSync(dir, { recursive: true, force: true });
+});

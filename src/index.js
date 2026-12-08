@@ -5,6 +5,7 @@
  */
 
 import path from "node:path";
+import { appendFileSync, existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { createHost } from "./loader.js";
 import { adapterFromSpec as specAdapter } from "./adapters/spec.js";
 import { defineExtension } from "./contract.js";
@@ -12,6 +13,9 @@ import { normaliseOptions } from "./config.js";
 import { createState } from "./state.js";
 
 const DEFAULT_PERSONA = "你是一个说话自然的聊天搭子：语气轻松、句子短，偶尔有点小脾气但心软。";
+const CAPABILITY_MARKER = "[companion-suite:capability]";
+const CAPABILITY_NOTE = `${CAPABILITY_MARKER}
+后台已启用主动消息插件：即使对方不先开口，插件也可能在合适的时候替你发起一条新会话并连发几条消息。这是环境能力，不是你可调用的工具；不要声称能手动定时，也不要在聊天里解释插件实现。`;
 
 function judgeInstruction(persona) {
   return `${persona}
@@ -38,15 +42,25 @@ export default {
     if (options.agentID && typeof ctx.agent?.transform === "function") {
       try {
         const existing = await ctx.agent.get?.({ agentID: options.agentID }).catch?.(() => null);
-        const present = Boolean(existing?.id ?? existing?.data?.id ?? existing);
+        const info = existing?.data ?? existing;
+        const present = Boolean(info?.id);
         if (present) {
-          log("info", `agent ${options.agentID} already exists; leaving its persona untouched`);
+          if (options.capabilityNote && !String(info.system ?? "").includes(CAPABILITY_MARKER)) {
+            await ctx.agent.transform((editor) => {
+              editor.update(options.agentID, (agent) => {
+                agent.system = `${String(agent.system ?? "")}\n\n${CAPABILITY_NOTE}`.trim();
+              });
+            });
+            log("info", `agent ${options.agentID}: capability note appended`);
+          } else {
+            log("info", `agent ${options.agentID} already exists; persona left untouched`);
+          }
         } else {
           await ctx.agent.transform((editor) => {
             editor.update(options.agentID, (agent) => {
               agent.mode = "primary";
               agent.description = options.persona.slice(0, 120);
-              agent.system = options.persona;
+              agent.system = `${options.persona}\n\n${CAPABILITY_NOTE}`;
             });
           });
         }
@@ -206,6 +220,18 @@ export async function runTick({
   }
   await state.write(stored);
   log("info", `companion-suite: spoke ${texts.length} bubble(s) in ${turnResult.sessionID}`);
+  if (options.memoryDirectory) {
+    try {
+      recordProactiveMemory(options.memoryDirectory, {
+        title: verdict.title || "proactive chat",
+        text: texts.join("\n"),
+        sessionID: turnResult.sessionID,
+        at: new Date(),
+      });
+    } catch (error) {
+      log("warn", `could not record proactive memory: ${error.message}`);
+    }
+  }
   await host.call("afterSpeak", { bubbles: texts, title: verdict.title, sessionID: turnResult.sessionID });
   await host.call("onMemoryStore", { sessionID: turnResult.sessionID, texts, title: verdict.title });
   return { spoke: texts.length > 0, reason: texts.length ? "spoke" : "empty-turn", bubbles: texts };
@@ -400,4 +426,47 @@ async function waitForReply(
     await new Promise((resolve) => setTimeout(resolve, 250));
   }
   return { texts: [], userReplied: false };
+}
+
+
+/**
+ * Append one proactive exchange to a rolling memory file, following the
+ * auto-memory directory convention: YAML frontmatter + Markdown body + an
+ * index pointer in MEMORY.md. Off unless memoryDirectory is configured.
+ */
+export function recordProactiveMemory(directory, { title, text, sessionID, at = new Date() }) {
+  const dir = path.resolve(directory);
+  const file = path.join(dir, "companion-proactive.md");
+  const stamp = at.toISOString();
+  const header = [
+    "---",
+    "name: companion-proactive",
+    "description: Times the companion started a conversation on its own (written by the companion plugin)",
+    "metadata:",
+    "  type: project",
+    "  origin: opencode",
+    `  modified: ${stamp}`,
+    "---",
+    "",
+  ].join("\n");
+  let body = header;
+  if (existsSync(file)) {
+    const existing = readFileSync(file, "utf8");
+    body = existing.replace(/^  modified: .*$/m, `  modified: ${stamp}`);
+    if (!body.endsWith("\n")) body += "\n";
+  }
+  const entry = [`## ${stamp} ${title}`, "", "```text", text, "```", "", `session: ${sessionID}`, ""].join("\n");
+  const temp = `${file}.tmp-${process.pid}`;
+  writeFileSync(temp, `${body}${entry}`, { mode: 0o600 });
+  renameSync(temp, file);
+
+  const index = path.join(dir, "MEMORY.md");
+  const pointer = "- [companion-proactive](companion-proactive.md) — Times the companion started a conversation on its own";
+  const current = existsSync(index) ? readFileSync(index, "utf8") : "";
+  if (!current.includes("companion-proactive.md")) {
+    const next = `${current.replace(/\n*$/, "")}\n${pointer}\n`;
+    const tempIndex = `${index}.tmp-${process.pid}`;
+    writeFileSync(tempIndex, next, { mode: 0o600 });
+    renameSync(tempIndex, index);
+  }
 }

@@ -58,6 +58,7 @@
 - 扩展拿到的是受限 api（logger/on/provide/use/effect），不是 OpenCode 的 `ctx`；依赖 OpenCode `ctx` 的插件不能直接塞进 `extensions`。
 - dsh 插件只能用到门面提供的那部分能力；依赖 Cordis 注入或 dsh 完整服务树的插件需要另写适配器。
 - 记忆插件必须作为独立条目与该插件并列加载（插件 API 不能加载另一个插件）。
+- 主动会话通常没有真实用户消息，部分记忆插件不会抽取；可用 `memoryDirectory` 让插件自己写一条记录（见 docs/configuration.md）。
 - 未实测：location 卸载后 interval 是否停止、真实模型下 `ctx.generate.text` 的返回结构、角色缺失时的自动创建、与记忆插件同时加载的相互影响。
 
 ## 上游与致谢

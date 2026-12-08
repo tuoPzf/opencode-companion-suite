@@ -111,6 +111,14 @@ export function normaliseOptions(raw) {
       return raw.variant;
     })(),
     agentID: raw.agentID === null ? null : typeof raw.agentID === "string" && raw.agentID ? raw.agentID : "companion",
+    capabilityNote: raw.capabilityNote !== false,
+    memoryDirectory: (() => {
+      if (raw.memoryDirectory === undefined || raw.memoryDirectory === null) return null;
+      if (typeof raw.memoryDirectory !== "string" || !raw.memoryDirectory.startsWith("/")) {
+        throw new OptionError("memoryDirectory must be an absolute path or null");
+      }
+      return raw.memoryDirectory;
+    })(),
     persona:
       typeof raw.persona === "string" && raw.persona.trim()
         ? raw.persona.trim()
