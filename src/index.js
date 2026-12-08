@@ -5,7 +5,7 @@
  */
 
 import path from "node:path";
-import { appendFileSync, existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { createHost } from "./loader.js";
 import { adapterFromSpec as specAdapter } from "./adapters/spec.js";
 import { defineExtension } from "./contract.js";
@@ -37,35 +37,51 @@ export default {
     const log = (level, message) => ctx.log?.(level, message);
     const state = createState(ctx.storage, options.stateKey);
 
-    // Ensure the persona agent exists; never overwrite a persona the user
-    // already wrote by hand. Best-effort, never fatal.
+    // Ensure the persona agent exists. Never overwrite a hand-written persona:
+    // only append the capability marker, and only when the lookup proves the
+    // agent is absent or returns a usable record. A failed lookup means "leave
+    // it alone", not "recreate it".
     if (options.agentID && typeof ctx.agent?.transform === "function") {
       try {
-        const existing = await ctx.agent.get?.({ agentID: options.agentID }).catch?.(() => null);
-        const info = existing?.data ?? existing;
-        const present = Boolean(info?.id);
-        if (present) {
-          if (options.capabilityNote && !String(info.system ?? "").includes(CAPABILITY_MARKER)) {
+        let fetched;
+        let lookupFailed = typeof ctx.agent.get !== "function";
+        try {
+          if (!lookupFailed) fetched = await ctx.agent.get({ agentID: options.agentID });
+        } catch (error) {
+          lookupFailed = true;
+          log("debug", `agent lookup failed: ${error.message}`);
+        }
+        const info = fetched?.data ?? fetched ?? null;
+        // Only a positive "not found" may lead to creation. Anything we cannot
+        // read confidently leaves the existing persona alone.
+        const notFound = !lookupFailed && (fetched === null || fetched === undefined);
+        const usable = !lookupFailed && info && typeof info.id === "string";
+
+        if (usable) {
+          if (options.capabilityNote) {
             await ctx.agent.transform((editor) => {
               editor.update(options.agentID, (agent) => {
-                agent.system = `${String(agent.system ?? "")}\n\n${CAPABILITY_NOTE}`.trim();
+                if (!String(agent.system ?? "").includes(CAPABILITY_MARKER)) {
+                  agent.system = `${String(agent.system ?? "").trimEnd()}\n\n${CAPABILITY_NOTE}`.trim();
+                }
               });
             });
-            log("info", `agent ${options.agentID}: capability note appended`);
-          } else {
-            log("info", `agent ${options.agentID} already exists; persona left untouched`);
           }
-        } else {
+        } else if (notFound) {
           await ctx.agent.transform((editor) => {
             editor.update(options.agentID, (agent) => {
               agent.mode = "primary";
               agent.description = options.persona.slice(0, 120);
-              agent.system = `${options.persona}\n\n${CAPABILITY_NOTE}`;
+              agent.system = options.capabilityNote
+                ? `${options.persona}\n\n${CAPABILITY_NOTE}`
+                : options.persona;
             });
           });
+        } else {
+          log("warn", `agent ${options.agentID}: unexpected lookup shape; leaving configuration untouched`);
         }
       } catch (error) {
-        log("warn", `could not create agent ${options.agentID}: ${error.message}`);
+        log("warn", `could not prepare agent ${options.agentID}: ${error.message}`);
       }
     }
     const host = createHost({ log: ({ level, message }) => log(level, message) });
@@ -220,9 +236,9 @@ export async function runTick({
   }
   await state.write(stored);
   log("info", `companion-suite: spoke ${texts.length} bubble(s) in ${turnResult.sessionID}`);
-  if (options.memoryDirectory) {
+  if (options.memoryDirectory && texts.length > 0) {
     try {
-      recordProactiveMemory(options.memoryDirectory, {
+      await recordProactiveMemory(options.memoryDirectory, {
         title: verdict.title || "proactive chat",
         text: texts.join("\n"),
         sessionID: turnResult.sessionID,
@@ -434,7 +450,23 @@ async function waitForReply(
  * auto-memory directory convention: YAML frontmatter + Markdown body + an
  * index pointer in MEMORY.md. Off unless memoryDirectory is configured.
  */
-export function recordProactiveMemory(directory, { title, text, sessionID, at = new Date() }) {
+function writeAtomic(target, content, mode) {
+  const temp = `${target}.tmp-${process.pid}`;
+  try {
+    writeFileSync(temp, content, { mode });
+    renameSync(temp, target);
+  } finally {
+    if (existsSync(temp)) {
+      try {
+        unlinkSync(temp);
+      } catch {
+        /* best effort */
+      }
+    }
+  }
+}
+
+export async function recordProactiveMemory(directory, { title, text, sessionID, at = new Date() }) {
   const dir = path.resolve(directory);
   const file = path.join(dir, "companion-proactive.md");
   const stamp = at.toISOString();
@@ -455,18 +487,16 @@ export function recordProactiveMemory(directory, { title, text, sessionID, at = 
     body = existing.replace(/^  modified: .*$/m, `  modified: ${stamp}`);
     if (!body.endsWith("\n")) body += "\n";
   }
-  const entry = [`## ${stamp} ${title}`, "", "```text", text, "```", "", `session: ${sessionID}`, ""].join("\n");
-  const temp = `${file}.tmp-${process.pid}`;
-  writeFileSync(temp, `${body}${entry}`, { mode: 0o600 });
-  renameSync(temp, file);
+  const fence = "`".repeat(Math.max(3, ...(text.match(/`+/g) ?? []).map((run) => run.length + 1)));
+  const entry = [`## ${stamp} ${title}`, "", `${fence}text`, text, fence, "", `session: ${sessionID}`, ""].join("\n");
+  writeAtomic(file, `${body}${entry}`, 0o600);
 
   const index = path.join(dir, "MEMORY.md");
   const pointer = "- [companion-proactive](companion-proactive.md) — Times the companion started a conversation on its own";
   const current = existsSync(index) ? readFileSync(index, "utf8") : "";
   if (!current.includes("companion-proactive.md")) {
     const next = `${current.replace(/\n*$/, "")}\n${pointer}\n`;
-    const tempIndex = `${index}.tmp-${process.pid}`;
-    writeFileSync(tempIndex, next, { mode: 0o600 });
-    renameSync(tempIndex, index);
+    const mode = existsSync(index) ? statSync(index).mode & 0o777 : 0o600;
+    writeAtomic(index, next, mode);
   }
 }

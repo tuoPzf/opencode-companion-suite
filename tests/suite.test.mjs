@@ -99,8 +99,8 @@ test("proactive memory writes a rolling file and index pointer", async () => {
   const path = await import("node:path");
   const { recordProactiveMemory } = await import("../src/index.js");
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "memory-"));
-  recordProactiveMemory(dir, { title: "下雨了", text: "第一句", sessionID: "ses_a", at: new Date("2026-12-08T01:00:00Z") });
-  recordProactiveMemory(dir, { title: "早上", text: "第二句", sessionID: "ses_b", at: new Date("2026-12-08T02:00:00Z") });
+  await recordProactiveMemory(dir, { title: "下雨了", text: "第一句", sessionID: "ses_a", at: new Date("2026-12-08T01:00:00Z") });
+  await recordProactiveMemory(dir, { title: "早上", text: "第二句", sessionID: "ses_b", at: new Date("2026-12-08T02:00:00Z") });
   const body = fs.readFileSync(path.join(dir, "companion-proactive.md"), "utf8");
   assert.match(body, /name: companion-proactive/);
   assert.match(body, /## 2026-12-08T01:00:00.000Z 下雨了/);
@@ -110,4 +110,48 @@ test("proactive memory writes a rolling file and index pointer", async () => {
   assert.match(index, /companion-proactive\.md/);
   assert.equal(fs.statSync(path.join(dir, "companion-proactive.md")).mode & 0o777, 0o600);
   fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test("capability note is appended once and never overwrites the persona", async () => {
+  const suite = (await import("../src/index.js")).default;
+  const made = [];
+  const ctxFor = (system) => ({
+    options: { chatDirectory: "/tmp/example-chat", providerID: "p", modelID: "m" },
+    log: () => {},
+    storage: { async get() { return undefined; }, async set() {} },
+    agent: {
+      async get() { return { id: "companion", system }; },
+      async transform(fn) {
+        fn({ update: (id, mutate) => { const a = { system }; mutate(a); made.push(a.system); } });
+      },
+    },
+    session: { async list() { return { data: [] }; } },
+    generate: { async text() { return "{}"; } },
+  });
+
+  await suite.setup(ctxFor("原始人设"));
+  assert.equal(made.length, 1);
+  assert.match(made[0], /原始人设/);
+  assert.match(made[0], /companion-suite:capability/);
+
+  made.length = 0;
+  const withMarker = `原始人设\n\n[companion-suite:capability]\n已有说明`;
+  await suite.setup(ctxFor(withMarker));
+  assert.deepEqual(made, [withMarker], "already-present note must not change the system");
+
+  made.length = 0;
+  const broken = ctxFor("原始人设");
+  broken.agent.get = async () => { throw new Error("lookup failed"); };
+  await suite.setup(broken);
+  assert.deepEqual(made, [], "a failed lookup must not create or overwrite the agent");
+
+  const weird = ctxFor("原始人设");
+  weird.agent.get = async () => ({ data: { name: "companion" } });
+  await suite.setup(weird);
+  assert.deepEqual(made, [], "an object without an id must not fall into the create branch");
+
+  const noGet = ctxFor("原始人设");
+  delete noGet.agent.get;
+  await suite.setup(noGet);
+  assert.deepEqual(made, [], "an agent without a get function must not be overwritten");
 });

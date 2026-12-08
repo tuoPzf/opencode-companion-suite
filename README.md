@@ -6,7 +6,7 @@
 - 只影响启用了它的那个项目，全局配置不动；
 - 除了聊天目录和模型，其余全部有默认值。
 
-> 状态：加载器与适配层有 41 项单元测试；项目级加载已在本机 OpenCode 2.1.4 上实测（插件出现在 `/api/plugin` 且 active，受控 tick 能建出真实会话、多条气泡、隐藏输入、deny-all）。尚未实测的部分见「已知限制」。
+> 状态：加载器与适配层有 43 项单元测试；项目级加载已在本机 OpenCode 2.1.4 上实测（插件出现在 `/api/plugin` 且 active，受控 tick 能建出真实会话、多条气泡、隐藏输入、deny-all）。尚未实测的部分见「已知限制」。
 
 ## 它做什么
 
@@ -58,6 +58,7 @@
 - 扩展拿到的是受限 api（logger/on/provide/use/effect），不是 OpenCode 的 `ctx`；依赖 OpenCode `ctx` 的插件不能直接塞进 `extensions`。
 - dsh 插件只能用到门面提供的那部分能力；依赖 Cordis 注入或 dsh 完整服务树的插件需要另写适配器。
 - 记忆插件必须作为独立条目与该插件并列加载（插件 API 不能加载另一个插件）。
+- 角色自动创建依赖 `ctx.agent.get/transform`；真实 2.1.4 上的返回形状与「缺失时能否创建」尚未实测，失败时只会记一条 warn，不会覆盖现有人设。
 - 主动会话通常没有真实用户消息，部分记忆插件不会抽取；可用 `memoryDirectory` 让插件自己写一条记录（见 docs/configuration.md）。
 - 未实测：location 卸载后 interval 是否停止、真实模型下 `ctx.generate.text` 的返回结构、角色缺失时的自动创建、与记忆插件同时加载的相互影响。
 

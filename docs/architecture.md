@@ -45,6 +45,11 @@ idle ──tick──> cooldown（距上次 < minGap）──> 等下一次
 
 先占位再发言，崩溃也不会连发。
 
+### 记忆与能力告知
+
+- 主动会话通常没有真实用户消息，部分记忆插件只抽取含用户消息的会话。`memoryDirectory` 打开后，插件在每次成功发言后把内容写进 `<dir>/companion-proactive.md`（frontmatter + Markdown），并在 `MEMORY.md` 补一条索引，格式与常见 auto-memory 目录一致。
+- `capabilityNote` 会在角色 system 末尾追加一条带标记的说明，让模型知道自己可能被插件触发开口；已存在的人设只追加、不覆盖，重复启动不会重复追加。
+
 ### 加载器边界
 
 - 扩展拿到的是受限 api，不是 OpenCode `ctx`；

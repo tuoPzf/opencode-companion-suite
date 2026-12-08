@@ -298,7 +298,12 @@ test("a user message during the turn stops the burst", async () => {
     extensions: [],
   };
   const state = createState(store, "k");
+  const memory = await import("node:fs");
+  const memDir = memory.mkdtempSync("/tmp/example-mem-");
+  options.memoryDirectory = memDir;
   const result = await runTick({ ctx, options, host, state });
   assert.equal(result.spoke, false);
   assert.equal((await state.read()).unanswered, 0);
+  assert.equal(memory.existsSync(`${memDir}/companion-proactive.md`), false, "an empty turn must not write memory");
+  memory.rmSync(memDir, { recursive: true, force: true });
 });
