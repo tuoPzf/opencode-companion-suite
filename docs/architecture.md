@@ -45,6 +45,10 @@ idle ──tick──> cooldown（距上次 < minGap）──> 等下一次
 
 先占位再发言，崩溃也不会连发。
 
+### 跨会话上下文
+
+判断是否开口时读取最近最多 3 条本插件会话的最近消息与标题（按时间排序），降低在兄弟会话里重复同一话题的概率；聊天窗口本身仍受会话隔离限制。主动开口的提示词里带当前时间，普通聊天没有可靠的时间注入（2.1.4 的 session instruction API 在本环境不可用）。
+
 ### 记忆与能力告知
 
 - 主动会话通常没有真实用户消息，部分记忆插件只抽取含用户消息的会话。`memoryDirectory` 打开后，插件在每次成功发言后把内容写进 `<dir>/companion-proactive.md`（frontmatter + Markdown），并在 `MEMORY.md` 补一条索引，格式与常见 auto-memory 目录一致。

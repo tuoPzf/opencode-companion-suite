@@ -155,3 +155,35 @@ test("capability note is appended once and never overwrites the persona", async 
   await suite.setup(noGet);
   assert.deepEqual(made, [], "an agent without a get function must not be overwritten");
 });
+
+test("cross-session context keeps the newest messages in old→new order", async () => {
+  const { recentExchange } = await import("../src/index.js");
+  const sessions = [
+    { id: "ses_new", title: "最新", time: { updated: 300 } },
+    { id: "ses_mid", title: "中间", time: { updated: 200 } },
+    { id: "ses_old", title: "最旧", time: { updated: 100 } },
+  ];
+  const script = {
+    ses_new: [1, 2, 3, 4, 5, 6].map((n) => ({ type: "assistant", content: [{ type: "text", text: `new-${n}` }], time: { created: 3000 + n } })),
+    ses_mid: [1, 2, 3, 4, 5, 6].map((n) => ({ type: "assistant", content: [{ type: "text", text: `mid-${n}` }], time: { created: 2000 + n } })),
+    ses_old: [1, 2, 3, 4, 5, 6].map((n) => ({ type: "assistant", content: [{ type: "text", text: `old-${n}` }], time: { created: 1000 + n } })),
+  };
+  const ctx = { session: { async context({ sessionID }) { return script[sessionID]; } } };
+  const result = await recentExchange(ctx, sessions);
+  assert.equal(result.items.length, 14);
+  assert.equal(result.items.at(-1)[1], "new-6", "newest message must survive the window");
+  const created = result.items.map(([, text]) => text);
+  const indexNew = created.indexOf("new-1");
+  const indexOld = created.indexOf("old-6");
+  assert.ok(indexOld < indexNew, "older session must come first");
+  assert.deepEqual(result.titles, ["最新", "中间", "最旧"]);
+});
+
+test("recentExchange tolerates messages without timestamps", async () => {
+  const { recentExchange } = await import("../src/index.js");
+  const messages = [{ type: "assistant", content: [{ type: "text", text: "无时间" }] }];
+  const ctx = { session: { async context() { return messages; } } };
+  const result = await recentExchange(ctx, [{ id: "ses_x", title: "t" }]);
+  assert.equal(result.items.length, 1);
+  assert.equal(result.items[0][1], "无时间");
+});

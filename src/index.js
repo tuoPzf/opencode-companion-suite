@@ -21,7 +21,7 @@ function judgeInstruction(persona) {
   return `${persona}
 现在轮到你决定：这一刻要不要主动找对方说话。
 参考：现在几点、最近几条对话、对方多久没说话、上次你开口后对方回没回。
-不要每次都说话；刚说过而对方没回要更克制。
+不要每次都说话；刚说过而对方没回要更克制；不要重复最近会话里已经聊过的话题。
 只输出一行 JSON：{"speak": true/false, "bubbles": 2-4, "title": "2-8字短标题", "reason": "一句话"}`;
 }
 
@@ -165,7 +165,7 @@ export async function runTick({
   }
 
   const sessions = await listOwned(ctx, options);
-  const recent = await recentExchange(ctx, sessions);
+  const recent = await recentExchange(ctx, sessions.slice(0, 3));
   if (recent.lastUserAt && stored.lastSpoke && recent.lastUserAt > stored.lastSpoke) {
     stored.unanswered = 0;
   }
@@ -258,6 +258,9 @@ export function buildPrompt({ moment, options, minutesSince, unanswered, recent,
   const lines = [judgeInstruction(options.persona ?? DEFAULT_PERSONA), "", `现在：${local.toISOString().slice(0, 16).replace("T", " ")}`];
   lines.push(minutesSince === null ? "你还没主动说过话。" : `距上次主动开口：约 ${Math.floor(minutesSince)} 分钟。`);
   lines.push(`连续没被回复的主动消息数：${unanswered}`);
+  if (recent.titles?.length) {
+    lines.push(`最近主动开过的会话（避免重复话题）：${recent.titles.join("；")}`);
+  }
   if (recent.lastUserAt) {
     const quiet = Math.max(0, Math.floor((moment.getTime() - recent.lastUserAt) / 60000));
     lines.push(`对方上次发言距今：约 ${quiet} 分钟。`);
@@ -329,24 +332,34 @@ async function listOwned(ctx, options) {
   );
 }
 
-async function recentExchange(ctx, sessions) {
-  const newest = sessions[0];
-  if (!newest) return { items: [], lastUserAt: null };
-  const messages = await ctx.session?.context?.({ sessionID: newest.id });
-  const list = Array.isArray(messages) ? messages : messages?.data ?? [];
+export async function recentExchange(ctx, sessions) {
+  if (!sessions.length) return { items: [], lastUserAt: null, titles: [] };
   const items = [];
+  const titles = [];
   let lastUserAt = null;
-  for (const message of list) {
-    if (!message || !["user", "assistant"].includes(message.type)) continue;
-    const text =
-      message.type === "assistant"
-        ? (message.content ?? []).filter((part) => (part.type ?? "text") === "text").map((part) => part.text ?? "").join("")
-        : message.text ?? "";
-    if (!text.trim()) continue;
-    items.push([message.type, text]);
-    if (message.type === "user" && message.time?.created) lastUserAt = message.time.created;
+  // The newest few owned sessions, because proactive chats are separate sessions
+  // and the judge must not forget what it already said in a sibling one.
+  for (const session of sessions) {
+    if (session.title) titles.push(String(session.title).slice(0, 40));
+    const messages = await ctx.session?.context?.({ sessionID: session.id });
+    const list = Array.isArray(messages) ? messages : messages?.data ?? [];
+    const local = [];
+    for (const message of list) {
+      if (!message || !["user", "assistant"].includes(message.type)) continue;
+      const text =
+        message.type === "assistant"
+          ? (message.content ?? []).filter((part) => (part.type ?? "text") === "text").map((part) => part.text ?? "").join("")
+          : message.text ?? "";
+      if (!text.trim()) continue;
+      local.push([message.type, text, message.time?.created ?? 0]);
+      if (message.type === "user" && message.time?.created) lastUserAt = Math.max(lastUserAt ?? 0, message.time.created);
+    }
+    for (const entry of local.slice(-6)) items.push(entry);
   }
-  return { items: items.slice(-10), lastUserAt };
+  // Sessions arrive newest-first; sort everything by timestamp so the label
+  // "old → new" is true and the tail keeps the newest messages.
+  items.sort((a, b) => (a[2] ?? 0) - (b[2] ?? 0));
+  return { items: items.slice(-14).map(([role, text]) => [role, text]), lastUserAt, titles };
 }
 
 async function runTurn({ ctx, options, verdict, bubbles, log, isStopped = () => false }) {
@@ -372,7 +385,7 @@ async function runTurn({ ctx, options, verdict, bubbles, log, isStopped = () => 
   if (isStopped()) return { sessionID, sent: 0, texts: [], userReplied: false };
   const baseline = await assistantBodies(ctx, sessionID);
   const userBaseline = await countUserMessages(ctx, sessionID);
-  const prompt = "用你平时聊天的口吻主动说一句话，只写台词，不要旁白。";
+  const prompt = `${clockText(options.utcOffsetMinutes)}。用你平时聊天的口吻主动说一句话，只写台词，不要旁白。`;
   await ctx.session.synthetic({ sessionID, text: prompt, delivery: "queue", resume: true });
   let reply = await waitForReply(ctx, sessionID, {
     baseline,
@@ -450,6 +463,11 @@ async function waitForReply(
  * auto-memory directory convention: YAML frontmatter + Markdown body + an
  * index pointer in MEMORY.md. Off unless memoryDirectory is configured.
  */
+function clockText(offsetMinutes) {
+  const local = new Date(Date.now() + offsetMinutes * 60_000);
+  return `现在：${local.toISOString().slice(0, 16).replace("T", " ")}（UTC${offsetMinutes >= 0 ? "+" : ""}${offsetMinutes / 60}）`;
+}
+
 function writeAtomic(target, content, mode) {
   const temp = `${target}.tmp-${process.pid}`;
   try {

@@ -12,7 +12,7 @@
 | `memoryDirectory` | null | auto-memory 目录（需已存在）；每次成功发言后写记录并更新索引 |
 | `agentID` | `companion` | 角色 id；已存在时不覆盖其人设，缺失时尝试创建；设为 `null` 则用服务默认角色 |
 | `tickMinutes` | 5 | 多久判断一次，1–1440 |
-| `minGapMinutes` | 4 | 两次主动开口的硬间隔 |
+| `minGapMinutes` | 30 | 两次主动开口的硬间隔 |
 | `quietMs` | 5000 | 文本稳定多久算「这一条说完了」 |
 | `replyTimeoutMs` | 120000 | 单条气泡最多等多久 |
 | `utcOffsetMinutes` | 480 | 判断提示词里显示的本地时间 |
@@ -57,6 +57,8 @@
 
 1. `memoryDirectory`（该目录需已存在）：插件在每次成功发言后，把内容追加到 `<memoryDirectory>/companion-proactive.md`（带 frontmatter），并在 `MEMORY.md` 里补一条索引指针。格式与常见的 auto-memory 目录一致。
 2. 若你的记忆插件支持「助手消息也抽取」，用它自带的配置开启即可，不必设置 `memoryDirectory`。
+
+判断「要不要开口」时会读取最近最多 3 条本插件会话的对话与标题，避免在兄弟会话里重复同一话题。
 
 另外 `capabilityNote` 会在角色 system 末尾追加一段能力说明，避免模型在普通聊天里声称「我不能主动发消息」。已存在的人设不会被覆盖，只追加这一段（幂等，带标记）。
 

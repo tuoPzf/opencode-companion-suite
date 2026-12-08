@@ -124,7 +124,7 @@ export function normaliseOptions(raw) {
         ? raw.persona.trim()
         : "你是一个说话自然的聊天搭子：语气轻松、句子短，偶尔有点小脾气但心软。",
     tickMinutes: Math.min(Math.max(positiveNumber(raw.tickMinutes, "tickMinutes", 5), 1), 1440),
-    minGapMinutes: positiveNumber(raw.minGapMinutes, "minGapMinutes", 4),
+    minGapMinutes: positiveNumber(raw.minGapMinutes, "minGapMinutes", 30),
     quietMs: positiveNumber(raw.quietMs, "quietMs", 5000),
     replyTimeoutMs: positiveNumber(raw.replyTimeoutMs, "replyTimeoutMs", 120000),
     utcOffsetMinutes: (() => {
